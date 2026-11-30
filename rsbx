@@ -107,6 +107,83 @@ set_github_secret() {
     gum log --level warn "Could not set the GitHub secret in $1"
 }
 
+ENV_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/rsbx"
+
+# Runs inside the sandbox as bash -c, with the new export lines on stdin.
+# Each line rsbx writes ends in "# rsbx-env:<source file>". Drops every such
+# line except those from files in RSBX_ENV_KEEP ("/a.enc.env/b.enc.env/"),
+# which the host couldn't decrypt this time, then appends stdin. So keys from
+# a deleted file disappear, and a failed decrypt leaves that file's old keys.
+read -r -d '' ENV_SCRIPT <<'EOF' || true
+set -eu
+f=/etc/sandbox-persistent.sh
+m="# rsbx-env:"
+tmp=$(mktemp)
+if [ -f "$f" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      *"$m"*)
+        case "$RSBX_ENV_KEEP" in
+          *"/${line##*"$m"}/"*) ;;
+          *) continue ;;
+        esac
+        ;;
+    esac
+    printf '%s\n' "$line"
+  done <"$f" >"$tmp"
+fi
+cat >>"$tmp"
+cat "$tmp" >"$f"
+rm -f "$tmp"
+EOF
+
+# Decrypt $ENV_DIR/*enc.env with sops on the host and write the variables
+# into sandbox $1's env file, replacing what the last launch wrote. The env
+# file is sourced before every shell command in the sandbox, so new values
+# reach a running sandbox's next command. Values go over stdin, not argv.
+sync_env() {
+  local file src out line key value block="" keep="/" count=0 have_sops=1
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf '\n$ sbx exec -i %q bash -c <load %s/*enc.env via sops>\n' "$1" "$(tilde "$ENV_DIR")"
+    return 0
+  fi
+  command -v sops >/dev/null 2>&1 || have_sops=0
+  for file in "$ENV_DIR"/*enc.env; do
+    [ -f "$file" ] || continue
+    src=${file##*/}
+    if [ "$have_sops" -eq 0 ]; then
+      warn "sops is not installed; keeping $src's previous values in $1 (install with: brew install sops)"
+      keep="$keep$src/"
+      continue
+    fi
+    if ! out=$(sops -d --output-type dotenv "$file"); then
+      warn "Could not decrypt $(tilde "$file"); keeping its previous values in $1"
+      keep="$keep$src/"
+      continue
+    fi
+    count=$((count + 1))
+    while IFS= read -r line; do
+      case "$line" in "" | "#"*) continue ;; esac
+      key=${line%%=*}
+      value=${line#*=}
+      case "$key" in
+        "$line" | "" | [!A-Za-z_]* | *[!A-Za-z0-9_]*)
+          warn "Skipping a line in $src that isn't KEY=value with a valid variable name"
+          continue
+          ;;
+      esac
+      printf -v line 'export %s=%q # rsbx-env:%s' "$key" "$value" "$src"
+      block="$block$line"$'\n'
+    done <<EOF
+$out
+EOF
+  done
+  printf '\n$ sbx exec -i %q bash -c <load %d env file(s) from %s>\n' "$1" "$count" "$(tilde "$ENV_DIR")"
+  printf '%s' "$block" |
+    sbx exec -i -e "RSBX_ENV_KEEP=$keep" "$1" bash -c "$ENV_SCRIPT" ||
+    warn "Could not load env files into $1"
+}
+
 # Copy host skills (~/.agents/skills first, then other agents' dirs) into sbx's
 # shared store, which each sandbox links into ~/.claude/skills when it starts.
 # Re-run on every launch so edits on the host reach the store. Skills deleted
@@ -499,6 +576,7 @@ create_sandbox() {
     die "could not create sandbox $NAME"
   set_github_secret "$NAME"
   set_git_identity "$NAME" "${PROJECTS[0]}"
+  sync_env "$NAME"
   launch sbx run --name "$NAME"
 }
 
@@ -516,6 +594,7 @@ open_sandbox() {
   # because exec starts a stopped sandbox.
   [ "$DRY_RUN" -eq 1 ] || dir=$(sbx exec "$NAME" pwd 2>/dev/null) || dir=""
   set_git_identity "$NAME" "$dir"
+  sync_env "$NAME"
   launch sbx run --name "$NAME"
 }
 

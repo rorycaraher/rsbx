@@ -46,4 +46,28 @@ After **Remove sandboxes**, `rsbx` removes the sbx-built images (`sandbox-kit-as
 
 A sandbox's own disk only grows. Deleting files inside it doesn't give the space back to the host, so its `SIZE` in `sbx df -v` stays at the most it has ever held. The freed space is reused before the disk grows again. To get that space back, remove the sandbox and create it again.
 
+## Environment variables
+
+To give sandboxes environment variables (API keys and so on), put them in sops-encrypted dotenv files in `~/.config/rsbx/` (or `$XDG_CONFIG_HOME/rsbx/`). `rsbx` loads every file ending in `enc.env` there:
+
+```sh
+mkdir -p ~/.config/rsbx
+cat > ~/.config/rsbx/api.env <<'EOF'
+OPENAI_API_KEY=sk-...
+STRIPE_KEY=rk_test_...
+EOF
+sops encrypt --output ~/.config/rsbx/api.enc.env ~/.config/rsbx/api.env
+rm ~/.config/rsbx/api.env
+```
+
+sops needs a key set up first, for example an age key and a `.sops.yaml` creation rule; see the [sops docs](https://github.com/getsops/sops#usage). To change a file, run `sops edit ~/.config/rsbx/api.enc.env`.
+
+Each line is `KEY=value`. The value is everything after the first `=`, taken literally, so don't quote it. Blank lines and lines starting with `#` are skipped, and so are lines whose key isn't a valid shell variable name (with a warning). When the same key is in more than one file, the file that sorts last wins.
+
+The variables are loaded on every launch, not when the sandbox is created, so you never have to recreate a sandbox to change them. Before each `sbx run`, `rsbx` decrypts the files on the host and replaces the variables it wrote into the sandbox's `/etc/sandbox-persistent.sh` last time. The decrypted values go to the sandbox over stdin, so they never appear in a command line. That file is sourced before every shell command in the sandbox, so a sandbox that's already running sees the new values in its next command.
+
+- **Deleted file:** its variables are removed from the sandbox at the next launch. Deleting every file clears them all.
+- **File that fails to decrypt:** its variables keep their values from the last launch, and you get a warning. The other files still update.
+- **`sops` not installed:** nothing changes, and you get a warning. Install it with `brew install sops`.
+
 Before each launch, `rsbx` also runs `sbx skills import --force`, copying skills from `~/.agents/skills` (then `~/.claude/skills`, `~/.cursor/skills`, etc.; the first copy of each name wins) into sbx's shared store. Sandboxes see them in `~/.claude/skills` from their next start, so stop a running sandbox (`rsbx` → Stop) to pick up new skills. Skills deleted on the host stay in the store until `sbx skills rm <name>`.
