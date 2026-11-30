@@ -36,6 +36,14 @@ Before each launch, `rsbx` copies the git `user.name` and `user.email` that appl
 
 When it creates a sandbox, `rsbx` stores your host's GitHub token (`gh auth token`) as that sandbox's `github` secret, so `git push` and `gh` work inside without `gh auth login`. `gh auth status` in the sandbox still reports logged out; that's expected. It's skipped with a warning if `gh` isn't installed or logged in on the host.
 
+## Build directories
+
+Projects are shared with your Mac, so a `.venv` or `node_modules` built in the sandbox would put Linux binaries in your checkout (and break tools like `ruff` on the Mac). To prevent this, `rsbx` mounts a sandbox-only directory over each project's build directories on every launch: `node_modules`, `.venv`, `target`, `.direnv`, Go's `bin`/`dist`, and the Zig, Elixir and Haskell equivalents. The Mac and the sandbox each keep their own, so run `uv sync`, `npm install` etc. once in each sandbox. Missing directories are created empty in your checkout so there is something to mount over.
+
+Projects created mid-session aren't covered until the next launch. As a fallback for uv, the sandbox sets `UV_PROJECT_ENVIRONMENT=.venv-linux`, and `rsbx` adds `.venv-linux/` to `.git/info/exclude`.
+
+If a `.venv` already has Linux binaries, rebuild it on the Mac: `rm -rf .venv && uv sync`.
+
 ## Disk space
 
 Every so often sbx builds a new image for the sandboxes you create, a full copy of about 1.5 GB that shares nothing with older ones. `sbx rm` keeps these images even after the last sandbox using one is gone, so they pile up. Recreating sandboxes to save space makes it worse.

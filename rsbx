@@ -107,6 +107,184 @@ set_github_secret() {
     gum log --level warn "Could not set the GitHub secret in $1"
 }
 
+# Runs inside the sandbox as python3 -c. Workspaces are shared with the Mac,
+# so a .venv, node_modules or target/ built in the sandbox fills the Mac's
+# checkout with Linux binaries (and the sandbox sees the Mac's, which it can't
+# run). This bind-mounts a sandbox-only directory from ~/.cache/rsbx-shadow
+# over each such directory, so each side keeps its own. Bind mounts don't
+# survive a sandbox restart, so this runs on every launch; ones already in
+# place are left alone.
+#
+# Workspaces are the writable virtiofs mounts from the host at their host
+# path; clone-mode checkouts and read-only mounts are skipped. A mount point
+# has to exist on the host, so this may create empty directories there.
+#
+# As a fallback for projects started mid-session (not covered until the next
+# launch) or a sandbox started with plain 'sbx run', it also points uv at
+# .venv-linux, and adds that to each workspace's .git/info/exclude.
+read -r -d '' SHADOW_SCRIPT <<'EOF' || true
+import os, re, subprocess, sys
+
+ENV_FILE = "/etc/sandbox-persistent.sh"
+MARK = "# rsbx-shadow"
+UV_ENV = ".venv-linux"
+STORE = os.path.expanduser("~/.cache/rsbx-shadow")
+MAX_DEPTH = 4    # how deep under a workspace to look for marker files
+MAX_MOUNTS = 50  # per workspace, shallowest first
+
+def named(*names):
+    return lambda f: f in names
+
+def python_marker(f):
+    return f in ("pyproject.toml", "setup.py", "Pipfile") or (
+        f.startswith("requirements") and f.endswith(".txt"))
+
+# (marker file test, directory beside it, mode). "all": create the directory
+# beside every marker. "top": create it beside the outermost marker only, and
+# cover nested ones only if they exist (workspace members share the root's).
+# "existing": cover it only if it exists.
+RULES = [
+    (named("package.json"), "node_modules", "all"),
+    (python_marker, ".venv", "top"),
+    (named("Cargo.toml"), "target", "top"),
+    (named("go.mod"), "bin", "existing"),
+    (named("go.mod"), "dist", "existing"),
+    (named(".envrc"), ".direnv", "existing"),
+    (named("build.zig"), ".zig-cache", "top"),
+    (named("build.zig"), "zig-out", "top"),
+    (named("mix.exs"), "_build", "top"),
+    (named("stack.yaml"), ".stack-work", "top"),
+    (named("cabal.project"), "dist-newstyle", "top"),
+]
+PRUNE = {r[1] for r in RULES} | {".git", UV_ENV, "__pycache__", "vendor",
+    "third_party", "testdata", "fixtures", "__fixtures__"}
+
+MOUNT = """
+import ctypes, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+args, status = sys.argv[1:], 0
+for src, dst in zip(args[::2], args[1::2]):
+    if libc.mount(os.fsencode(src), os.fsencode(dst), None, 4096, None):  # MS_BIND
+        print("rsbx: could not mount over %s: %s" % (dst, os.strerror(ctypes.get_errno())), file=sys.stderr)
+        status = 1
+sys.exit(status)
+"""
+
+def warn(msg):
+    print("rsbx: " + msg, file=sys.stderr)
+
+def unescape(field):
+    return os.fsdecode(re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m.group(1), 8)]), field))
+
+# [(root, mount point, mount options, fs type, source)] from mountinfo.
+def mounts():
+    out = []
+    with open("/proc/self/mountinfo", "rb") as f:
+        for line in f:
+            left, right = line.split(b" - ", 1)
+            l, r = left.split(), right.split()
+            out.append((unescape(l[3]), unescape(l[4]), l[5].decode(), r[0].decode(), r[1].decode()))
+    return out
+
+# {rule index: set of directories holding that rule's marker} under ws.
+def markers(ws):
+    found = {}
+    for dirpath, dirnames, filenames in os.walk(ws):
+        depth = dirpath[len(ws):].count(os.sep)
+        dirnames[:] = [d for d in dirnames if depth < MAX_DEPTH and d not in PRUNE]
+        for i, rule in enumerate(RULES):
+            if any(rule[0](f) for f in filenames):
+                found.setdefault(i, set()).add(dirpath)
+    return found
+
+# [(path, create)] to cover under ws, shallowest first.
+def candidates(ws):
+    out = {}
+    for i, dirs in markers(ws).items():
+        _, name, mode = RULES[i]
+        for d in dirs:
+            nested = any(p != d and d.startswith(p.rstrip("/") + "/") for p in dirs)
+            create = mode == "all" or (mode == "top" and not nested)
+            path = os.path.join(d, name)
+            out[path] = out.get(path, False) or create
+    return sorted(out.items(), key=lambda kv: (kv[0].count("/"), kv[0]))
+
+def shadow(ws, mounted):
+    pairs, kept = [], 0
+    found = candidates(ws)
+    if len(found) > MAX_MOUNTS:
+        warn("%s has %d build directories; covering only the %d shallowest" % (ws, len(found), MAX_MOUNTS))
+        found = found[:MAX_MOUNTS]
+    for path, create in found:
+        if path in mounted:
+            kept += 1
+            continue
+        if os.path.islink(path) or (os.path.lexists(path) and not os.path.isdir(path)):
+            continue
+        try:
+            if not os.path.isdir(path):
+                if not create:
+                    continue
+                os.mkdir(path)
+            src = STORE + path
+            os.makedirs(src, exist_ok=True)
+        except OSError as e:
+            warn("could not prepare %s: %s" % (path, e.strerror))
+            continue
+        pairs += [src, path]
+    if pairs:
+        subprocess.run(["sudo", "-n", sys.executable, "-I", "-c", MOUNT] + pairs)
+    new = [os.path.relpath(p, ws) for p in pairs[1::2] if os.path.ismount(p)]
+    if new or kept:
+        print("%s: %d sandbox-only build dir(s)%s" % (ws, kept + len(new),
+            (", new: " + " ".join(new)) if new else ""))
+
+def exclude_uv_env(ws):
+    r = subprocess.run(["git", "-C", ws, "rev-parse", "--path-format=absolute",
+        "--git-path", "info/exclude"], capture_output=True, text=True)
+    if r.returncode:
+        return
+    path, line = r.stdout.strip(), UV_ENV + "/"
+    try:
+        text = open(path).read() if os.path.exists(path) else ""
+        if line in text.splitlines():
+            return
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a") as f:
+            f.write(("" if text.endswith("\n") or not text else "\n") + line + "\n")
+    except OSError as e:
+        warn("could not add %s to %s: %s" % (line, path, e.strerror))
+
+# Rewrite in place: the file's directory, /etc, isn't writable.
+def set_uv_env():
+    try:
+        with open(ENV_FILE) as f:
+            lines = [l if l.endswith("\n") else l + "\n" for l in f if MARK not in l]
+    except FileNotFoundError:
+        lines = []
+    lines.append("export UV_PROJECT_ENVIRONMENT=%s %s\n" % (UV_ENV, MARK))
+    with open(ENV_FILE, "w") as f:
+        f.writelines(lines)
+
+table = mounts()
+mounted = {m[1] for m in table}
+workspaces = [m[1] for m in table if m[3] == "virtiofs" and m[4] == "host"
+    and m[0] == m[1] and m[2].split(",")[0] == "rw"]
+set_uv_env()
+for ws in workspaces:
+    exclude_uv_env(ws)
+    shadow(ws, mounted)
+EOF
+
+# Give sandbox $1 its own copy of each workspace's build directories; see
+# SHADOW_SCRIPT.
+shadow_build_dirs() {
+  printf '\n$ sbx exec %q python3 -I -c <mount sandbox-only build dirs>\n' "$1"
+  [ "$DRY_RUN" -eq 1 ] && return 0
+  sbx exec "$1" python3 -I -c "$SHADOW_SCRIPT" ||
+    warn "Could not set up sandbox-only build dirs in $1"
+}
+
 ENV_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/rsbx"
 
 # Runs inside the sandbox as bash -c, with the new export lines on stdin.
@@ -576,6 +754,7 @@ create_sandbox() {
     die "could not create sandbox $NAME"
   set_github_secret "$NAME"
   set_git_identity "$NAME" "${PROJECTS[0]}"
+  shadow_build_dirs "$NAME"
   sync_env "$NAME"
   launch sbx run --name "$NAME"
 }
@@ -594,6 +773,7 @@ open_sandbox() {
   # because exec starts a stopped sandbox.
   [ "$DRY_RUN" -eq 1 ] || dir=$(sbx exec "$NAME" pwd 2>/dev/null) || dir=""
   set_git_identity "$NAME" "$dir"
+  shadow_build_dirs "$NAME"
   sync_env "$NAME"
   launch sbx run --name "$NAME"
 }
