@@ -13,7 +13,7 @@ Usage: rsbx [-n|--dry-run] [-h|--help]
 Choose an existing sandbox or configure a new one, then launch Claude Code.
 Esc goes back one step; Ctrl-C quits.
 
-  -n, --dry-run   Print the sbx command that launches a sandbox, without running it
+  -n, --dry-run   Print the sbx commands that launch or remove things, without running them
   -h, --help      Show this help
 
 Environment:
@@ -118,6 +118,82 @@ sync_skills() {
   fi
   sbx skills import --force >/dev/null ||
     gum log --level warn "Could not import skills; run 'sbx skills import' to see why"
+}
+
+# awk program over 'sbx df -v' output. Prints "ID NAME" for each image sbx
+# assembled for a sandbox (sandbox-kit-assembled, sbx/claude) that no sandbox
+# uses, running or stopped. NAME is repo:tag, or "-" when untagged. Skips
+# the base template, which every new sandbox is built from. Exits 3 if the
+# images table isn't laid out as expected, so nothing is removed by mistake.
+# Parses the table because sbx documents no JSON schema for df.
+read -r -d '' UNUSED_IMAGES_AWK <<'EOF' || true
+/^Images space usage/ { images = 1; next }
+/space usage$/ { images = 0 }
+images && /^REPOSITORY/ {
+  ok = ($2 == "TAG" && $3 == "IMAGE" && $4 == "ID" && $NF == "CONTAINERS")
+  next
+}
+images && ok && NF >= 8 {
+  if ($NF !~ /^[0-9]+$/) { ok = 0; next }
+  if ($NF != "0") { used[$3] = 1; next }
+  if ($1 !~ /(^|\/)(library\/sandbox-kit-assembled|sbx\/claude)$/) next
+  rows[++n] = $3 " " ($2 == "<none>" ? "-" : $1 ":" $2)
+}
+END {
+  if (!ok) exit 3
+  for (i = 1; i <= n; i++) {
+    split(rows[i], f, " ")
+    if (!(f[1] in used)) print rows[i]
+  }
+}
+EOF
+
+# Remove image $1 (an ID); the rest are its tagged names. Tries the ID first,
+# then each name, in case sbx won't remove an ID that has several names.
+remove_image() {
+  local id="$1" name
+  shift
+  step sbx template rm --force "$id" && return 0
+  [ "$#" -gt 0 ] || return 1
+  for name in "$@"; do
+    step sbx template rm --force "$name" || return 1
+  done
+}
+
+# Remove the images sbx built for sandboxes that no longer exist. sbx keeps
+# them after 'sbx rm', and each is a full ~1.5 GB copy. Images that sandboxes
+# use are kept, because a sandbox needs the image it was created from.
+remove_unused_images() {
+  local df list id name prev="" names=() count=0 failed=0
+  df=$(sbx df -v) || {
+    warn "Could not run 'sbx df -v'; no images removed"
+    return 0
+  }
+  list=$(printf '%s\n' "$df" | awk "$UNUSED_IMAGES_AWK") || {
+    warn "Didn't recognise the image table from 'sbx df -v'; no images removed"
+    return 0
+  }
+  list=$(printf '%s\n' "$list" | sort -u)
+  if [ -z "$list" ]; then
+    gum log --level info "No unused sandbox images to remove"
+    return 0
+  fi
+  # Sorted by ID, so an image's names are adjacent. "." flushes the last.
+  while read -r id name; do
+    if [ "$id" != "$prev" ] && [ -n "$prev" ]; then
+      count=$((count + 1))
+      remove_image "$prev" ${names[@]+"${names[@]}"} || failed=$((failed + 1))
+      names=()
+    fi
+    prev="$id"
+    [ "$name" = "-" ] || names+=("$name")
+  done <<EOF
+$list
+. -
+EOF
+  [ "$failed" -eq 0 ] ||
+    warn "Could not remove $failed of $count unused image(s); see the errors above"
+  [ "$DRY_RUN" -eq 1 ] || { echo; sbx df; }
 }
 
 # Run gum with the given arguments, storing its output in ANSWER. Returns 1
@@ -505,7 +581,8 @@ main() {
   # Esc in an action's first prompt comes back here; Esc here quits.
   while :; do
     prompt choose --header "What do you want to do?" \
-      "Open an existing sandbox" "Create a new sandbox" "Stop sandboxes" "Remove sandboxes" ||
+      "Open an existing sandbox" "Create a new sandbox" "Stop sandboxes" "Remove sandboxes" \
+      "Remove unused images" ||
       exit 0
 
     case "$ANSWER" in
@@ -523,7 +600,11 @@ main() {
         ;;
       "Remove sandboxes")
         run_steps step_pick_remove step_confirm_remove || continue
-        sbx rm --force "${NAMES[@]}"
+        step sbx rm --force "${NAMES[@]}" || die "could not remove ${NAMES[*]}"
+        remove_unused_images
+        ;;
+      "Remove unused images")
+        remove_unused_images
         ;;
     esac
     return

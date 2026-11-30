@@ -17,7 +17,7 @@ ln -s "$PWD/rsbx" ~/.local/bin/rsbx  # or any other directory on your PATH
 
 ```sh
 rsbx            # interactive
-rsbx --dry-run  # print the sbx command instead of running it
+rsbx --dry-run  # print the sbx commands instead of running them
 ```
 
 Esc goes back one step (for example, from the sandbox picker back to the main menu, so you can choose "Create" instead). Esc on the main menu, or Ctrl-C at any point, quits.
@@ -35,5 +35,15 @@ Each sandbox is a separate named VM (default `claude-<project>`) with its own mo
 Before each launch, `rsbx` copies the git `user.name` and `user.email` that apply to the primary project (honoring `include` and `includeIf`) into the sandbox's `/etc/sandbox-persistent.sh`, so Claude's commits are authored as you rather than `agent@<sandbox>.docker.internal`.
 
 When it creates a sandbox, `rsbx` stores your host's GitHub token (`gh auth token`) as that sandbox's `github` secret, so `git push` and `gh` work inside without `gh auth login`. `gh auth status` in the sandbox still reports logged out; that's expected. It's skipped with a warning if `gh` isn't installed or logged in on the host.
+
+## Disk space
+
+Every so often sbx builds a new image for the sandboxes you create, a full copy of about 1.5 GB that shares nothing with older ones. `sbx rm` keeps these images even after the last sandbox using one is gone, so they pile up. Recreating sandboxes to save space makes it worse.
+
+After **Remove sandboxes**, `rsbx` removes the sbx-built images (`sandbox-kit-assembled` and `sbx/claude`) that no sandbox uses any more, stopped sandboxes included. Then it prints `sbx df`. To clean up without removing a sandbox, choose **Remove unused images** from the main menu. The base `sandbox-templates` image is kept because new sandboxes are built from it. So is any image a sandbox still uses, because a sandbox needs the image it was created from. `rsbx --dry-run` lists the `sbx template rm` commands without running them.
+
+`rsbx` works out which images are in use from the `sbx df -v` table. If that table's layout changes, it warns and removes nothing.
+
+A sandbox's own disk only grows. Deleting files inside it doesn't give the space back to the host, so its `SIZE` in `sbx df -v` stays at the most it has ever held. The freed space is reused before the disk grows again. To get that space back, remove the sandbox and create it again.
 
 Before each launch, `rsbx` also runs `sbx skills import --force`, copying skills from `~/.agents/skills` (then `~/.claude/skills`, `~/.cursor/skills`, etc.; the first copy of each name wins) into sbx's shared store. Sandboxes see them in `~/.claude/skills` from their next start, so stop a running sandbox (`rsbx` → Stop) to pick up new skills. Skills deleted on the host stay in the store until `sbx skills rm <name>`.
