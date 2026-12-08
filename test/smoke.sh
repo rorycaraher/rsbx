@@ -19,6 +19,10 @@ STUB
 chmod +x "$stubs"/*
 
 failures=0
+if [ ! -x "$RSBX" ]; then
+  echo "FAIL: rsbx is not executable"
+  failures=1
+fi
 # expect STATUS PATTERN ARGS...: rsbx exits STATUS and its output contains PATTERN.
 expect() {
   local want="$1" pattern="$2" out status=0
