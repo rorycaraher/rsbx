@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
-# rsbx: interactive launcher for Claude Code in Docker Sandboxes (sbx).
+# rsbx: interactive launcher for coding agents (Claude Code by default) in
+# Docker Sandboxes (sbx).
 # Written for bash 3.2, the version macOS ships.
 set -eu
 
+# The sbx agent new sandboxes run. Everything else rsbx does reads from
+# ~/.agents on the host, so swapping the agent only needs this and, for an
+# agent that doesn't read ~/.agents/AGENTS.md itself, an AGENT_INSTRUCTIONS
+# entry.
+AGENT="${RSBX_AGENT:-claude}"
 OTHER_PATH="+ other path..."
 DRY_RUN=0
 
@@ -10,7 +16,8 @@ usage() {
   cat <<EOF
 Usage: rsbx [-n|--dry-run] [-h|--help] [SANDBOX]
 
-Choose an existing sandbox or configure a new one, then launch Claude Code.
+Choose an existing sandbox or configure a new one, then launch the agent
+(\$RSBX_AGENT, default claude) in it.
 Esc goes back one step; Ctrl-C quits.
 
 With SANDBOX, the name of an existing sandbox, skip the menus and open it.
@@ -21,6 +28,7 @@ With SANDBOX, the name of an existing sandbox, skip the menus and open it.
 Environment:
   GIT_PROJECTS_ROOT   Colon-separated directories whose subdirectories are
                       offered as projects to mount (default: ~)
+  RSBX_AGENT          sbx agent for new sandboxes (default: claude)
 EOF
 }
 
@@ -80,14 +88,14 @@ set_git_identity() {
   name=$(git -C "$dir" config user.name 2>/dev/null) || name=""
   email=$(git -C "$dir" config user.email 2>/dev/null) || email=""
   if [ -z "$name" ] || [ -z "$email" ]; then
-    gum log --level warn "No git user.name/user.email for $dir; sandbox commits will use git's default identity"
+    warn "No git user.name/user.email for $dir; sandbox commits will use git's default identity"
     return 0
   fi
   printf '\n$ sbx exec %q bash -c <set git identity: %s <%s>>\n' "$1" "$name" "$email"
   [ "$DRY_RUN" -eq 1 ] && return 0
   sbx exec -e "RSBX_GIT_NAME=$name" -e "RSBX_GIT_EMAIL=$email" \
     "$1" bash -c "$IDENTITY_SCRIPT" ||
-    gum log --level warn "Could not set the git identity in $1"
+    warn "Could not set the git identity in $1"
 }
 
 # Give sandbox $1 the host's GitHub token as an sbx secret. The sandbox proxy
@@ -96,18 +104,18 @@ set_git_identity() {
 set_github_secret() {
   local token
   if ! command -v gh >/dev/null 2>&1; then
-    gum log --level warn "gh is not installed; skipping the GitHub secret (install with: brew install gh)"
+    warn "gh is not installed; skipping the GitHub secret (install with: brew install gh)"
     return 0
   fi
   # shellcheck disable=SC2016  # printing the command, not running it
   printf '\n$ sbx secret set github --sandbox %q -t "$(gh auth token)"\n' "$1"
   [ "$DRY_RUN" -eq 1 ] && return 0
   if ! token=$(gh auth token 2>/dev/null) || [ -z "$token" ]; then
-    gum log --level warn "No GitHub token from 'gh auth token'; run 'gh auth login' on the host, then: sbx secret set github --sandbox $1 -t \"\$(gh auth token)\""
+    warn "No GitHub token from 'gh auth token'; run 'gh auth login' on the host, then: sbx secret set github --sandbox $1 -t \"\$(gh auth token)\""
     return 0
   fi
   sbx secret set github --sandbox "$1" -t "$token" >/dev/null ||
-    gum log --level warn "Could not set the GitHub secret in $1"
+    warn "Could not set the GitHub secret in $1"
 }
 
 # Runs inside the sandbox as python3 -c. Workspaces are shared with the Mac,
@@ -365,8 +373,71 @@ EOF
     warn "Could not load env files into $1"
 }
 
+AGENTS_MD="$HOME/.agents/AGENTS.md"
+
+# Global instruction files, relative to the sandbox user's home, of agents
+# that don't read ~/.agents/AGENTS.md themselves. Each one that exists gets a
+# line importing ~/.agents/AGENTS.md. Add an agent's file here to support it.
+AGENT_INSTRUCTIONS=(.claude/CLAUDE.md)
+
+# Runs inside the sandbox as bash -c, with the host's AGENTS.md on stdin
+# (empty when RSBX_AGENTS_MD is 0, meaning the host has none: then the copy
+# and the import lines are removed). Instruction files are edited in place,
+# keeping everything except rsbx's own two lines, so the rules the image
+# ships with stay. An agent whose config directory doesn't exist is skipped.
+read -r -d '' INSTRUCTIONS_SCRIPT <<'EOF' || true
+set -eu
+m="<!-- rsbx: global instructions from the host's ~/.agents/AGENTS.md -->"
+inc="@~/.agents/AGENTS.md"
+if [ "$RSBX_AGENTS_MD" = 1 ]; then
+  mkdir -p ~/.agents
+  cat >~/.agents/AGENTS.md
+else
+  rm -f ~/.agents/AGENTS.md
+fi
+for rel in $RSBX_INSTRUCTIONS; do
+  f="$HOME/$rel"
+  [ -d "${f%/*}" ] || continue
+  tmp=$(mktemp)
+  if [ -f "$f" ]; then
+    # Drop rsbx's lines and the blank lines left at the end.
+    awk -v m="$m" -v inc="$inc" '
+      $0 == m || $0 == inc { next }
+      /^[ \t]*$/ { blank++; next }
+      { while (blank > 0) { print ""; blank-- } print }' "$f" >"$tmp"
+  fi
+  if [ "$RSBX_AGENTS_MD" = 1 ]; then
+    [ ! -s "$tmp" ] || echo >>"$tmp"
+    printf '%s\n%s\n' "$m" "$inc" >>"$tmp"
+  fi
+  cat "$tmp" >"$f"
+  rm -f "$tmp"
+done
+EOF
+
+# Copy the host's ~/.agents/AGENTS.md into sandbox $1 and import it from each
+# agent's own global instructions file, on top of the image's. Runs on every
+# launch, so edits on the host reach the sandbox's next agent session.
+sync_instructions() {
+  local have=0 src=/dev/null
+  if [ -f "$AGENTS_MD" ]; then
+    have=1
+    src="$AGENTS_MD"
+  fi
+  if [ "$have" -eq 1 ]; then
+    printf '\n$ sbx exec -i %q bash -c <copy %s and import it>\n' "$1" "$(tilde "$AGENTS_MD")"
+  else
+    printf '\n$ sbx exec %q bash -c <remove imported AGENTS.md: none on the host>\n' "$1"
+  fi
+  [ "$DRY_RUN" -eq 1 ] && return 0
+  sbx exec -i -e "RSBX_AGENTS_MD=$have" -e "RSBX_INSTRUCTIONS=${AGENT_INSTRUCTIONS[*]}" \
+    "$1" bash -c "$INSTRUCTIONS_SCRIPT" <"$src" ||
+    warn "Could not sync $(tilde "$AGENTS_MD") into $1"
+}
+
 # Copy host skills (~/.agents/skills first, then other agents' dirs) into sbx's
-# shared store, which each sandbox links into ~/.claude/skills when it starts.
+# shared store, which each sandbox links into its agent's skills directory
+# (~/.claude/skills for claude, ~/.agents/skills for codex) when it starts.
 # Re-run on every launch so edits on the host reach the store. Skills deleted
 # on the host stay in the store until 'sbx skills rm'.
 sync_skills() {
@@ -375,11 +446,11 @@ sync_skills() {
     return
   fi
   sbx skills import --force >/dev/null ||
-    gum log --level warn "Could not import skills; run 'sbx skills import' to see why"
+    warn "Could not import skills; run 'sbx skills import' to see why"
 }
 
 # awk program over 'sbx df -v' output. Prints "ID NAME" for each image sbx
-# assembled for a sandbox (sandbox-kit-assembled, sbx/claude) that no sandbox
+# assembled for a sandbox (sandbox-kit-assembled, sbx/$AGENT) that no sandbox
 # uses, running or stopped. NAME is repo:tag, or "-" when untagged. Skips
 # the base template, which every new sandbox is built from. Exits 3 if the
 # images table isn't laid out as expected, so nothing is removed by mistake.
@@ -394,7 +465,7 @@ images && /^REPOSITORY/ {
 images && ok && NF >= 8 {
   if ($NF !~ /^[0-9]+$/) { ok = 0; next }
   if ($NF != "0") { used[$3] = 1; next }
-  if ($1 !~ /(^|\/)(library\/sandbox-kit-assembled|sbx\/claude)$/) next
+  if ($1 !~ ("(^|/)(library/sandbox-kit-assembled|sbx/" agent ")$")) next
   rows[++n] = $3 " " ($2 == "<none>" ? "-" : $1 ":" $2)
 }
 END {
@@ -427,7 +498,7 @@ remove_unused_images() {
     warn "Could not run 'sbx df -v'; no images removed"
     return 0
   }
-  list=$(printf '%s\n' "$df" | awk "$UNUSED_IMAGES_AWK") || {
+  list=$(printf '%s\n' "$df" | awk -v agent="$AGENT" "$UNUSED_IMAGES_AWK") || {
     warn "Didn't recognise the image table from 'sbx df -v'; no images removed"
     return 0
   }
@@ -650,7 +721,7 @@ step_primary() {
   done
   [ "${#PROJECTS[@]}" -gt 1 ] || return "$SKIP"
 
-  prompt choose --header "Primary workspace (Claude starts here)" "${PROJECTS[@]}" ||
+  prompt choose --header "Primary workspace (the agent starts here)" "${PROJECTS[@]}" ||
     return 1
 
   for path in "${PROJECTS[@]}"; do
@@ -682,7 +753,7 @@ step_mounts() {
 default_name() {
   local base="${1##*/}"
   base=$(printf '%s' "$base" | tr -c 'A-Za-z0-9.-' '-')
-  printf 'claude-%s' "$base"
+  printf '%s-%s' "$AGENT" "$base"
 }
 
 # Step: set NAME.
@@ -708,7 +779,7 @@ step_name() {
 step_clone() {
   CLONE=0
   [ -d "${PROJECTS[0]}/.git" ] || return "$SKIP"
-  ask "Use clone mode? Claude works on a private clone instead of your checkout" || return 1
+  ask "Use clone mode? The agent works on a private clone instead of your checkout" || return 1
   [ "$ANSWER" != Yes ] || CLONE=1
 }
 
@@ -753,12 +824,13 @@ create_sandbox() {
   [ -z "$MEMORY" ] || flags+=(--memory "$MEMORY")
 
   sync_skills
-  step sbx create --name "$NAME" ${flags[@]+"${flags[@]}"} claude "${MOUNTS[@]}" ||
+  step sbx create --name "$NAME" ${flags[@]+"${flags[@]}"} "$AGENT" "${MOUNTS[@]}" ||
     die "could not create sandbox $NAME"
   set_github_secret "$NAME"
   set_git_identity "$NAME" "${PROJECTS[0]}"
   shadow_build_dirs "$NAME"
   sync_env "$NAME"
+  sync_instructions "$NAME"
   launch sbx run --name "$NAME"
 }
 
@@ -778,6 +850,7 @@ open_sandbox() {
   set_git_identity "$NAME" "$dir"
   shadow_build_dirs "$NAME"
   sync_env "$NAME"
+  sync_instructions "$NAME"
   launch sbx run --name "$NAME"
 }
 
@@ -837,6 +910,9 @@ main() {
   require gum "brew install gum"
   require fzf "brew install fzf"
   require sbx "brew trust docker/tap && brew install docker/tap/sbx"
+  case "$AGENT" in
+    "" | *[!a-z0-9-]*) die "RSBX_AGENT must be an sbx agent name like claude or codex, not '$AGENT'" ;;
+  esac
 
   SANDBOXES=$(sbx ls -q) || die "could not list sandboxes; run 'sbx login' if you are not signed in"
 

@@ -1,6 +1,6 @@
 # rsbx
 
-Interactive launcher for Claude Code in [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/). Opens, creates, stops and removes sandboxes via `gum` and `fzf` menus.
+Interactive launcher for coding agents (Claude Code by default) in [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/). Opens, creates, stops and removes sandboxes via `gum` and `fzf` menus.
 
 ## Install
 
@@ -23,7 +23,7 @@ rsbx --dry-run  # print the sbx commands instead of running them
 
 Esc goes back one step (for example, from the sandbox picker back to the main menu, so you can choose "Create" instead). Esc on the main menu, or Ctrl-C at any point, quits.
 
-Pick projects from the directories in `$GIT_PROJECTS_ROOT` (default: `~`) to mount into the sandbox VM at the same paths as on the host. Claude starts in the one you choose as primary. `GIT_PROJECTS_ROOT` takes a colon-separated list, like `PATH`, so projects can stay in separate directories (for example, one per org with its own git identity):
+Pick projects from the directories in `$GIT_PROJECTS_ROOT` (default: `~`) to mount into the sandbox VM at the same paths as on the host. The agent starts in the one you choose as primary. `GIT_PROJECTS_ROOT` takes a colon-separated list, like `PATH`, so projects can stay in separate directories (for example, one per org with its own git identity):
 
 ```sh
 export GIT_PROJECTS_ROOT="$HOME/work/acme:$HOME/work/personal"
@@ -31,9 +31,9 @@ export GIT_PROJECTS_ROOT="$HOME/work/acme:$HOME/work/personal"
 
 With one root the list shows project names; with several it shows `~/...` paths so that same-named projects stay distinct.
 
-Each sandbox is a separate named VM (default `claude-<project>`) with its own mounts, so you can keep one per project and run several at once. Run `rsbx` again to reopen, stop or remove them.
+Each sandbox is a separate named VM (default `<agent>-<project>`, e.g. `claude-myapp`) with its own mounts, so you can keep one per project and run several at once. Run `rsbx` again to reopen, stop or remove them.
 
-Before each launch, `rsbx` copies the git `user.name` and `user.email` that apply to the primary project (honoring `include` and `includeIf`) into the sandbox's `/etc/sandbox-persistent.sh`, so Claude's commits are authored as you rather than `agent@<sandbox>.docker.internal`.
+Before each launch, `rsbx` copies the git `user.name` and `user.email` that apply to the primary project (honoring `include` and `includeIf`) into the sandbox's `/etc/sandbox-persistent.sh`, so the agent's commits are authored as you rather than `agent@<sandbox>.docker.internal`.
 
 When it creates a sandbox, `rsbx` stores your host's GitHub token (`gh auth token`) as that sandbox's `github` secret, so `git push` and `gh` work inside without `gh auth login`. `gh auth status` in the sandbox still reports logged out; that's expected. It's skipped with a warning if `gh` isn't installed or logged in on the host.
 
@@ -49,7 +49,7 @@ If a `.venv` already has Linux binaries, rebuild it on the Mac: `rm -rf .venv &&
 
 Every so often sbx builds a new image for the sandboxes you create, a full copy of about 1.5 GB that shares nothing with older ones. `sbx rm` keeps these images even after the last sandbox using one is gone, so they pile up. Recreating sandboxes to save space makes it worse.
 
-After **Remove sandboxes**, `rsbx` removes the sbx-built images (`sandbox-kit-assembled` and `sbx/claude`) that no sandbox uses any more, stopped sandboxes included. Then it prints `sbx df`. To clean up without removing a sandbox, choose **Remove unused images** from the main menu. The base `sandbox-templates` image is kept because new sandboxes are built from it. So is any image a sandbox still uses, because a sandbox needs the image it was created from. `rsbx --dry-run` lists the `sbx template rm` commands without running them.
+After **Remove sandboxes**, `rsbx` removes the sbx-built images (`sandbox-kit-assembled` and `sbx/<agent>` for the current `RSBX_AGENT`) that no sandbox uses any more, stopped sandboxes included. Then it prints `sbx df`. To clean up without removing a sandbox, choose **Remove unused images** from the main menu. The base `sandbox-templates` image is kept because new sandboxes are built from it. So is any image a sandbox still uses, because a sandbox needs the image it was created from. `rsbx --dry-run` lists the `sbx template rm` commands without running them.
 
 `rsbx` works out which images are in use from the `sbx df -v` table. If that table's layout changes, it warns and removes nothing.
 
@@ -79,4 +79,13 @@ The variables are loaded on every launch, not when the sandbox is created, so yo
 - **File that fails to decrypt:** its variables keep their values from the last launch, and you get a warning. The other files still update.
 - **`sops` not installed:** nothing changes, and you get a warning. Install it with `brew install sops`.
 
-Before each launch, `rsbx` also runs `sbx skills import --force`, copying skills from `~/.agents/skills` (then `~/.claude/skills`, `~/.cursor/skills`, etc.; the first copy of each name wins) into sbx's shared store. Sandboxes see them in `~/.claude/skills` from their next start, so stop a running sandbox (`rsbx` → Stop) to pick up new skills. Skills deleted on the host stay in the store until `sbx skills rm <name>`.
+## Agent
+
+New sandboxes run the sbx agent named by `RSBX_AGENT` (default `claude`; for example `export RSBX_AGENT=codex`). Opening an existing sandbox runs whatever agent it was created with. Host-side agent config comes from `~/.agents`, not from any one agent's directory, so swapping the agent doesn't move your skills or instructions.
+
+## Skills and global instructions
+
+Before each launch, `rsbx` runs `sbx skills import --force`, copying skills from `~/.agents/skills` into sbx's shared store. (sbx also scans `~/.claude/skills`, `~/.cursor/skills` and so on after it, and the first copy of each name wins, so keep your skills in `~/.agents/skills`.) Sandboxes see them in their agent's skills directory (`~/.claude/skills` for Claude) from their next start, so stop a running sandbox (`rsbx` → Stop) to pick up new skills. Skills deleted on the host stay in the store until `sbx skills rm <name>`.
+
+Sandboxes don't read your user-level agent config from the host, so `rsbx` also copies `~/.agents/AGENTS.md` into the sandbox's `~/.agents/AGENTS.md` before each launch, and adds an import of it (`@~/.agents/AGENTS.md`) at the end of the agent's own global instructions, `~/.claude/CLAUDE.md` for Claude. The rules the sandbox image ships in that file stay, with yours on top; keep yours from contradicting them (for example, git in a sandbox pushes over HTTPS, not SSH). Edits on the host reach the sandbox at the next launch; an agent session that's already running keeps what it loaded. Deleting the host file removes the copy and the import at the next launch.
+

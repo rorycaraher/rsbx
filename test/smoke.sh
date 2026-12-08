@@ -37,5 +37,8 @@ expect 2 "Usage: rsbx" --bogus
 expect 2 "Usage: rsbx" -n claude-a claude-b
 expect 0 '$ sbx run --name claude-b' -n claude-b
 expect 1 "no sandbox named nope" -n nope
+expect 0 "AGENTS.md" -n claude-b
+RSBX_AGENT=codex expect 0 '$ sbx run --name claude-b' -n claude-b
+RSBX_AGENT='bad agent' expect 1 "RSBX_AGENT must be" -n claude-b
 
 [ "$failures" -eq 0 ] || exit 1
