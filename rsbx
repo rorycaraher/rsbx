@@ -8,10 +8,12 @@ DRY_RUN=0
 
 usage() {
   cat <<EOF
-Usage: rsbx [-n|--dry-run] [-h|--help]
+Usage: rsbx [-n|--dry-run] [-h|--help] [SANDBOX]
 
 Choose an existing sandbox or configure a new one, then launch Claude Code.
 Esc goes back one step; Ctrl-C quits.
+
+With SANDBOX, the name of an existing sandbox, skip the menus and open it.
 
   -n, --dry-run   Print the sbx commands that launch or remove things, without running them
   -h, --help      Show this help
@@ -808,6 +810,7 @@ step_confirm_remove() {
 }
 
 main() {
+  local target=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       -n | --dry-run) DRY_RUN=1 ;;
@@ -815,9 +818,16 @@ main() {
         usage
         exit 0
         ;;
-      *)
+      -*)
         usage >&2
         exit 2
+        ;;
+      *)
+        if [ -n "$target" ]; then
+          usage >&2
+          exit 2
+        fi
+        target="$1"
         ;;
     esac
     shift
@@ -828,6 +838,14 @@ main() {
   require sbx "brew trust docker/tap && brew install docker/tap/sbx"
 
   SANDBOXES=$(sbx ls -q) || die "could not list sandboxes; run 'sbx login' if you are not signed in"
+
+  if [ -n "$target" ]; then
+    printf '%s\n' "$SANDBOXES" | grep -Fxq -- "$target" ||
+      die "no sandbox named $target; run 'sbx ls' to see them, or 'rsbx' to create one"
+    NAME="$target"
+    open_sandbox
+    return
+  fi
 
   if [ -z "$SANDBOXES" ]; then
     configure_sandbox || exit 0

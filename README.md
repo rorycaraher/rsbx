@@ -17,6 +17,7 @@ ln -s "$PWD/rsbx" ~/.local/bin/rsbx  # or any other directory on your PATH
 
 ```sh
 rsbx            # interactive
+rsbx NAME       # open the existing sandbox NAME directly, no menus
 rsbx --dry-run  # print the sbx commands instead of running them
 ```
 
