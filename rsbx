@@ -15,7 +15,7 @@ Esc goes back one step; Ctrl-C quits.
 
 With SANDBOX, the name of an existing sandbox, skip the menus and open it.
 
-  -n, --dry-run   Print the sbx commands that launch or remove things, without running them
+  -n, --dry-run   Print the sbx commands that launch, stop or remove things, without running them
   -h, --help      Show this help
 
 Environment:
@@ -371,7 +371,7 @@ EOF
 # on the host stay in the store until 'sbx skills rm'.
 sync_skills() {
   if [ "$DRY_RUN" -eq 1 ]; then
-    printf '\n$ sbx skills import --force'
+    printf '\n$ sbx skills import --force\n'
     return
   fi
   sbx skills import --force >/dev/null ||
@@ -874,7 +874,7 @@ main() {
         ;;
       "Stop sandboxes")
         run_steps step_pick_stop || continue
-        sbx stop "${NAMES[@]}"
+        step sbx stop "${NAMES[@]}" || die "could not stop ${NAMES[*]}"
         ;;
       "Remove sandboxes")
         run_steps step_pick_remove step_confirm_remove || continue
