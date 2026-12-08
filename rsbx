@@ -99,6 +99,7 @@ set_github_secret() {
     gum log --level warn "gh is not installed; skipping the GitHub secret (install with: brew install gh)"
     return 0
   fi
+  # shellcheck disable=SC2016  # printing the command, not running it
   printf '\n$ sbx secret set github --sandbox %q -t "$(gh auth token)"\n' "$1"
   [ "$DRY_RUN" -eq 1 ] && return 0
   if ! token=$(gh auth token 2>/dev/null) || [ -z "$token" ]; then
